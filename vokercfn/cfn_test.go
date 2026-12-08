@@ -309,6 +309,53 @@ func TestMarshalResponseTruncatesLongFailureReason(t *testing.T) {
 	assert.True(t, utf8Valid(body))
 }
 
+func TestMarshalFailedResponseBinarySearchTruncation(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+	}{
+		{"ascii", strings.Repeat("a", maxResponseBytes*4)},
+		{"multibyte utf8", strings.Repeat("🙂", maxResponseBytes)},
+		{"escaped quotes", strings.Repeat(`"`, maxResponseBytes)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := response{
+				Status:             statusFailed,
+				Reason:             tc.reason,
+				PhysicalResourceID: "physical-123",
+				StackID:            "stack-123",
+				RequestID:          "request-123",
+				LogicalResourceID:  "Thing",
+			}
+			body := marshalFailedResponse(resp)
+			assert.LessOrEqual(t, len(body), maxResponseBytes)
+			assert.True(t, json.Valid(body))
+			assert.True(t, utf8Valid(body))
+
+			// Verify truncation kept a maximally-long prefix: adding one more
+			// rune from tc.reason would exceed maxResponseBytes.
+			got := decodeResponse(t, body)
+			assert.True(t, strings.HasPrefix(tc.reason, got.Reason))
+			assert.NotEmpty(t, got.Reason)
+			if len(got.Reason) < len(tc.reason) {
+				nextResp := resp
+				next := len(got.Reason)
+				for next < len(tc.reason) {
+					next++
+					if next == len(tc.reason) || (tc.reason[next]&0xC0) != 0x80 {
+						break
+					}
+				}
+				nextResp.Reason = tc.reason[:next]
+				nextBody, err := json.Marshal(nextResp)
+				require.NoError(t, err)
+				assert.Greater(t, len(nextBody), maxResponseBytes)
+			}
+		})
+	}
+}
+
 type observedProperties struct {
 	ServiceToken string `json:"ServiceToken"`
 	Message      string `json:"Message"`

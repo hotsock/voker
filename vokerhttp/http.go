@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/hotsock/voker"
@@ -93,13 +94,11 @@ func StartStreaming[E any](handler http.Handler, adapter StreamingAdapter[E], op
 // without running the blocking runtime loop.
 func eventHandler[E, R any](handler http.Handler, adapter Adapter[E, R]) func(context.Context, E) (R, error) {
 	return func(ctx context.Context, event E) (R, error) {
-		req, err := adapter.Request(ctx, event)
+		req, err := buildAdapterRequest(ctx, event, adapter.Request)
 		if err != nil {
 			var zero R
 			return zero, fmt.Errorf("failed to build http request: %w", err)
 		}
-
-		req = req.WithContext(context.WithValue(req.Context(), eventContextKey{}, event))
 
 		writer := newBufferedResponseWriter()
 		handler.ServeHTTP(writer, req)
@@ -114,13 +113,30 @@ func eventHandler[E, R any](handler http.Handler, adapter Adapter[E, R]) func(co
 	}
 }
 
+// buildAdapterRequest attaches the Lambda event to ctx before calling the
+// adapter so well-behaved adapters that pass ctx to http.NewRequestWithContext
+// avoid a redundant http.Request shallow copy via req.WithContext.
+func buildAdapterRequest[E any](ctx context.Context, event E, build func(context.Context, E) (*http.Request, error)) (*http.Request, error) {
+	reqCtx := context.WithValue(ctx, eventContextKey{}, event)
+	req, err := build(reqCtx, event)
+	if err != nil {
+		return nil, err
+	}
+	if req.Context() != reqCtx {
+		if _, ok := EventFromContext[E](req.Context()); !ok {
+			req = req.WithContext(context.WithValue(req.Context(), eventContextKey{}, event))
+		}
+	}
+	return req, nil
+}
+
 // bufferedResponseWriter is a minimal http.ResponseWriter that buffers the
 // handler's response in memory for conversion into a buffered Lambda
 // response. It implements [http.Flusher] as a no-op so handlers that flush
 // work unchanged in buffered mode.
 type bufferedResponseWriter struct {
 	header      http.Header
-	body        bytes.Buffer
+	body        strings.Builder
 	statusCode  int
 	wroteHeader bool
 }
@@ -154,7 +170,34 @@ func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
 	return w.body.Write(p)
 }
 
+func (w *bufferedResponseWriter) WriteString(s string) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.body.WriteString(s)
+}
+
 func (w *bufferedResponseWriter) Flush() {}
+
+// bufferedBody exposes a bufferedResponseWriter's accumulated body both as a
+// standard io.ReadCloser and directly as a string, so responseBody can return
+// text responses without re-allocating and copying the payload.
+type bufferedBody struct {
+	strings.Reader
+	str string
+}
+
+func newBufferedBody(s string) *bufferedBody {
+	b := &bufferedBody{str: s}
+	b.Reset(s)
+	return b
+}
+
+func (*bufferedBody) Close() error { return nil }
+
+func (b *bufferedBody) unreadString() string {
+	return b.str[int(b.Size())-b.Len():]
+}
 
 // result snapshots the handler's output as an *http.Response for an
 // [Adapter.Response] call.
@@ -163,22 +206,21 @@ func (w *bufferedResponseWriter) result() *http.Response {
 	if !w.wroteHeader {
 		statusCode = http.StatusOK
 	}
+	body := w.body.String()
 	return &http.Response{
 		StatusCode:    statusCode,
 		Header:        w.header,
-		Body:          io.NopCloser(bytes.NewReader(w.body.Bytes())),
-		ContentLength: int64(w.body.Len()),
+		Body:          newBufferedBody(body),
+		ContentLength: int64(len(body)),
 	}
 }
 
 func streamingEventHandler[E any](handler http.Handler, adapter StreamingAdapter[E]) func(context.Context, E) (io.Reader, error) {
 	return func(ctx context.Context, event E) (io.Reader, error) {
-		req, err := adapter.Request(ctx, event)
+		req, err := buildAdapterRequest(ctx, event, adapter.Request)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build http request: %w", err)
 		}
-
-		req = req.WithContext(context.WithValue(req.Context(), eventContextKey{}, event))
 
 		reader, writer := io.Pipe()
 		responseWriter := newStreamingResponseWriter(writer, adapter.StreamingResponseMetadata)
@@ -227,20 +269,20 @@ func EventFromContext[E any](ctx context.Context) (E, bool) {
 	return event, ok
 }
 
-// decodeEventBody returns the raw request body bytes for an event body,
-// decoding base64 when the event flags it as encoded.
-func decodeEventBody(body string, isBase64Encoded bool) ([]byte, error) {
+// eventBodyReader returns an io.Reader for an event body, decoding base64 when
+// flagged and avoiding extra allocations for empty or plain text bodies.
+func eventBodyReader(body string, isBase64Encoded bool) (io.Reader, error) {
 	if body == "" {
-		return nil, nil
+		return http.NoBody, nil
 	}
 	if isBase64Encoded {
 		decoded, err := base64.StdEncoding.DecodeString(body)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode base64 body: %w", err)
 		}
-		return decoded, nil
+		return bytes.NewReader(decoded), nil
 	}
-	return []byte(body), nil
+	return strings.NewReader(body), nil
 }
 
 // responseBody returns the Lambda response body for a handler response,
@@ -256,6 +298,32 @@ func decodeEventBody(body string, isBase64Encoded bool) ([]byte, error) {
 // is skipped whenever Content-Encoding is set, matching net/http servers.
 func responseBody(resp *http.Response) (body string, isBase64Encoded bool, err error) {
 	defer resp.Body.Close()
+
+	encodings := resp.Header["Content-Encoding"]
+
+	// Fast path for bufferedResponseWriter: avoid allocating and copying the
+	// body into an intermediate []byte (and another copy back to string).
+	if buffered, ok := resp.Body.(*bufferedBody); ok {
+		s := buffered.unreadString()
+		if len(s) == 0 {
+			return "", false, nil
+		}
+		if hasNonIdentityEncoding(encodings) {
+			return encodeBase64String(s), true, nil
+		}
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" && len(encodings) == 0 {
+			var sniff [512]byte
+			n := copy(sniff[:], s)
+			contentType = http.DetectContentType(sniff[:n])
+			resp.Header.Set("Content-Type", contentType)
+		}
+		if isTextContent(contentType) {
+			return s, false, nil
+		}
+		return encodeBase64String(s), true, nil
+	}
+
 	bodyBytes, err := readFullBody(resp)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to read response body: %w", err)
@@ -264,12 +332,12 @@ func responseBody(resp *http.Response) (body string, isBase64Encoded bool, err e
 		return "", false, nil
 	}
 
-	if isEncodedContent(resp.Header) {
+	if hasNonIdentityEncoding(encodings) {
 		return base64.StdEncoding.EncodeToString(bodyBytes), true, nil
 	}
 
 	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" && len(resp.Header.Values("Content-Encoding")) == 0 {
+	if contentType == "" && len(encodings) == 0 {
 		contentType = http.DetectContentType(bodyBytes)
 		resp.Header.Set("Content-Type", contentType)
 	}
@@ -278,6 +346,23 @@ func responseBody(resp *http.Response) (body string, isBase64Encoded bool, err e
 		return string(bodyBytes), false, nil
 	}
 	return base64.StdEncoding.EncodeToString(bodyBytes), true, nil
+}
+
+// encodeBase64String base64-encodes s into a single pre-sized allocation
+// without first copying s to a heap []byte.
+func encodeBase64String(s string) string {
+	var out strings.Builder
+	out.Grow(base64.StdEncoding.EncodedLen(len(s)))
+	var in [3072]byte // 3 * 1024: exact base64 input quantum
+	var enc [4096]byte
+	for len(s) > 0 {
+		n := copy(in[:], s)
+		m := base64.StdEncoding.EncodedLen(n)
+		base64.StdEncoding.Encode(enc[:m], in[:n])
+		out.Write(enc[:m])
+		s = s[n:]
+	}
+	return out.String()
 }
 
 // readFullBody reads the entire response body, sizing the buffer from
@@ -302,10 +387,14 @@ func readFullBody(resp *http.Response) ([]byte, error) {
 // regardless of Content-Type. Content-Encoding may list multiple codings
 // (e.g. "gzip, br"); any non-identity coding makes the body binary.
 func isEncodedContent(header http.Header) bool {
-	for _, value := range header.Values("Content-Encoding") {
+	return hasNonIdentityEncoding(header["Content-Encoding"])
+}
+
+func hasNonIdentityEncoding(values []string) bool {
+	for _, value := range values {
 		for coding := range strings.SplitSeq(value, ",") {
-			coding = strings.TrimSpace(strings.ToLower(coding))
-			if coding != "" && coding != "identity" {
+			coding = strings.TrimSpace(coding)
+			if coding != "" && !strings.EqualFold(coding, "identity") {
 				return true
 			}
 		}
@@ -317,12 +406,18 @@ func isEncodedContent(header http.Header) bool {
 // multi-value headers over single-value headers.
 func headerValue(single map[string]string, multi map[string][]string, key string) string {
 	if len(multi) > 0 {
+		if vals := multi[key]; len(vals) > 0 {
+			return vals[0]
+		}
 		for k, vals := range multi {
 			if strings.EqualFold(k, key) && len(vals) > 0 {
 				return vals[0]
 			}
 		}
 		return ""
+	}
+	if v := single[key]; v != "" {
+		return v
 	}
 	for k, v := range single {
 		if strings.EqualFold(k, key) {
@@ -333,17 +428,53 @@ func headerValue(single map[string]string, multi map[string][]string, key string
 }
 
 func mergedQueryValues(single map[string]string, multi map[string][]string) url.Values {
-	params := url.Values{}
+	if len(single) == 0 && len(multi) == 0 {
+		return nil
+	}
+	params := make(url.Values, max(len(single), len(multi)))
 	for k, v := range single {
 		params.Set(k, v)
 	}
 	for k, vals := range multi {
-		params.Del(k)
-		for _, v := range vals {
-			params.Add(k, v)
+		if len(vals) == 0 {
+			delete(params, k)
+			continue
 		}
+		params[k] = slices.Clone(vals)
 	}
 	return params
+}
+
+func flattenV2Headers(header http.Header) (headers map[string]string, cookies []string) {
+	if len(header) == 0 {
+		return nil, nil
+	}
+	headers = make(map[string]string, len(header))
+	for k, vals := range header {
+		if strings.EqualFold(k, "Set-Cookie") {
+			cookies = append(cookies, vals...)
+			continue
+		}
+		headers[strings.ToLower(k)] = strings.Join(vals, ", ")
+	}
+	if len(headers) == 0 {
+		return nil, cookies
+	}
+	return headers, cookies
+}
+
+func lowercaseMultiHeaders(header http.Header, clone bool) map[string][]string {
+	if len(header) == 0 {
+		return nil
+	}
+	multi := make(map[string][]string, len(header))
+	for k, vals := range header {
+		if clone {
+			vals = slices.Clone(vals)
+		}
+		multi[strings.ToLower(k)] = vals
+	}
+	return multi
 }
 
 func addMergedHeaders(req *http.Request, single map[string]string, multi map[string][]string) {

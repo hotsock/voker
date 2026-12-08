@@ -1,7 +1,6 @@
 package vokerhttp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -28,19 +27,12 @@ func (a *FunctionURL) Response(resp *http.Response) (FunctionURLResponse, error)
 // StreamingResponseMetadata converts HTTP status and headers into the Lambda
 // streaming integration prelude used by Function URLs.
 func (a *FunctionURL) StreamingResponseMetadata(statusCode int, header http.Header) StreamingResponseMetadata {
-	out := StreamingResponseMetadata{StatusCode: statusCode}
-	headers := make(map[string]string, len(header))
-	for k, values := range header {
-		if strings.EqualFold(k, "Set-Cookie") {
-			out.Cookies = append(out.Cookies, values...)
-			continue
-		}
-		headers[strings.ToLower(k)] = strings.Join(values, ", ")
+	headers, cookies := flattenV2Headers(header)
+	return StreamingResponseMetadata{
+		StatusCode: statusCode,
+		Headers:    headers,
+		Cookies:    cookies,
 	}
-	if len(headers) > 0 {
-		out.Headers = headers
-	}
-	return out
 }
 
 // FunctionURLRequest is the Lambda Function URL event (payload format 2.0).
@@ -154,7 +146,7 @@ type PayloadV2Response struct {
 }
 
 func buildV2Request(ctx context.Context, event PayloadV2Request) (*http.Request, error) {
-	body, err := decodeEventBody(event.Body, event.IsBase64Encoded)
+	body, err := eventBodyReader(event.Body, event.IsBase64Encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +162,7 @@ func buildV2Request(ctx context.Context, event PayloadV2Request) (*http.Request,
 	}
 	url := "https://" + host + uri
 
-	req, err := http.NewRequestWithContext(ctx, event.RequestContext.HTTP.Method, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, event.RequestContext.HTTP.Method, url, body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -210,18 +202,7 @@ func buildV2Response(resp *http.Response) (PayloadV2Response, error) {
 	}
 
 	// Flatten headers, separating Set-Cookie into the cookies array
-	headers := make(map[string]string, len(resp.Header))
-	for k, vals := range resp.Header {
-		lower := strings.ToLower(k)
-		if lower == "set-cookie" {
-			out.Cookies = append(out.Cookies, vals...)
-			continue
-		}
-		headers[lower] = strings.Join(vals, ", ")
-	}
-	if len(headers) > 0 {
-		out.Headers = headers
-	}
+	out.Headers, out.Cookies = flattenV2Headers(resp.Header)
 
 	return out, nil
 }

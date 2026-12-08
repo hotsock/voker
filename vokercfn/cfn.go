@@ -123,21 +123,21 @@ type eventMetadata struct {
 }
 
 func wrapRawWithClient[P, D any](handler Handler[P, D], client httpClient) func(context.Context, jsontext.Value) (struct{}, error) {
+	wrapped := wrapWithClient(handler, client)
 	return func(ctx context.Context, payload jsontext.Value) (struct{}, error) {
-		var metadata eventMetadata
-		if err := json.Unmarshal(payload, &metadata); err != nil {
-			return struct{}{}, fmt.Errorf("decode CloudFormation event metadata: %w", err)
-		}
-
 		var event Event[P]
 		if err := json.Unmarshal(payload, &event); err != nil {
+			var metadata eventMetadata
+			if metaErr := json.Unmarshal(payload, &metadata); metaErr != nil {
+				return struct{}{}, fmt.Errorf("decode CloudFormation event metadata: %w", metaErr)
+			}
 			if metadata.ResponseURL == "" {
 				return struct{}{}, fmt.Errorf("decode CloudFormation event: %w", err)
 			}
 			failed := response{
 				Status:             statusFailed,
 				Reason:             fmt.Sprintf("failed to decode CloudFormation event: %v", err),
-				PhysicalResourceID: fallbackMetadataPhysicalResourceID(metadata),
+				PhysicalResourceID: fallbackPhysicalResourceID(metadata.RequestType, metadata.PhysicalResourceID, metadata.RequestID),
 				StackID:            metadata.StackID,
 				RequestID:          metadata.RequestID,
 				LogicalResourceID:  metadata.LogicalResourceID,
@@ -148,14 +148,14 @@ func wrapRawWithClient[P, D any](handler Handler[P, D], client httpClient) func(
 			return struct{}{}, nil
 		}
 
-		return wrapWithClient(handler, client)(ctx, event)
+		return wrapped(ctx, event)
 	}
 }
 
 func wrapWithClient[P, D any](handler Handler[P, D], client httpClient) func(context.Context, Event[P]) (struct{}, error) {
 	return func(ctx context.Context, event Event[P]) (struct{}, error) {
 		base := response{
-			PhysicalResourceID: fallbackPhysicalResourceID(event),
+			PhysicalResourceID: fallbackPhysicalResourceID(event.RequestType, event.PhysicalResourceID, event.RequestID),
 			StackID:            event.StackID,
 			RequestID:          event.RequestID,
 			LogicalResourceID:  event.LogicalResourceID,
@@ -200,18 +200,11 @@ func wrapWithClient[P, D any](handler Handler[P, D], client httpClient) func(con
 	}
 }
 
-func fallbackPhysicalResourceID[P any](event Event[P]) string {
-	if event.RequestType != RequestCreate && event.PhysicalResourceID != "" {
-		return event.PhysicalResourceID
+func fallbackPhysicalResourceID(requestType RequestType, physicalID, requestID string) string {
+	if requestType != RequestCreate && physicalID != "" {
+		return physicalID
 	}
-	return event.RequestID
-}
-
-func fallbackMetadataPhysicalResourceID(event eventMetadata) string {
-	if event.RequestType != RequestCreate && event.PhysicalResourceID != "" {
-		return event.PhysicalResourceID
-	}
-	return event.RequestID
+	return requestID
 }
 
 func isNil(v any) bool {
@@ -315,16 +308,43 @@ func marshalFailedResponse(resp response) []byte {
 	resp.NoEcho = false
 	resp.Data = nil
 
-	for {
-		body, err := json.Marshal(resp)
-		if err == nil && len(body) <= maxResponseBytes {
-			return body
-		}
-		if resp.Reason == "" {
-			// All remaining fields are protocol strings and cannot fail to marshal.
-			return []byte(`{"Status":"FAILED","Reason":"response metadata exceeds the 4096-byte limit"}`)
-		}
-		_, size := utf8.DecodeLastRuneInString(resp.Reason)
-		resp.Reason = resp.Reason[:len(resp.Reason)-size]
+	if body, err := json.Marshal(resp); err == nil && len(body) <= maxResponseBytes {
+		return body
 	}
+
+	fullReason := resp.Reason
+	resp.Reason = ""
+	best, err := json.Marshal(resp)
+	if err != nil || len(best) > maxResponseBytes {
+		// All remaining fields are protocol strings and cannot fail to marshal.
+		return []byte(`{"Status":"FAILED","Reason":"response metadata exceeds the 4096-byte limit"}`)
+	}
+	if fullReason == "" {
+		return best
+	}
+
+	// Binary search for the longest valid UTF-8 prefix of fullReason that fits
+	// within CloudFormation's 4096-byte response limit.
+	lo, hi := 0, len(fullReason)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		for mid > lo && mid < len(fullReason) && !utf8.RuneStart(fullReason[mid]) {
+			mid--
+		}
+		if mid == lo {
+			_, size := utf8.DecodeRuneInString(fullReason[lo:])
+			mid = lo + size
+		}
+		resp.Reason = fullReason[:mid]
+		if candidate, err := json.Marshal(resp); err == nil && len(candidate) <= maxResponseBytes {
+			best = candidate
+			lo = mid
+		} else {
+			hi = mid - 1
+			for hi > lo && hi < len(fullReason) && !utf8.RuneStart(fullReason[hi]) {
+				hi--
+			}
+		}
+	}
+	return best
 }
