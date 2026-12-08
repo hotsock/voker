@@ -140,6 +140,11 @@ func (m *extensionManager) eventLoop(ext InternalExtension, id string) {
 			m.logger.ErrorContext(ctx, "extension event loop error", "extension", ext.Name, "error", err)
 			return
 		}
+		if m.ctx.Err() != nil {
+			// SIGTERM signal received while the event was in flight; don't
+			// dispatch it concurrently with (or after) OnSIGTERM.
+			return
+		}
 
 		switch event.EventType {
 		case ExtensionEventInvoke:

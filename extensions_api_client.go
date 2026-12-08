@@ -64,6 +64,11 @@ func (c *extensionAPIClient) register(name string, events []ExtensionEventType) 
 		Header:        http.Header{headerExtensionName: {name}},
 		Body:          newBytesReadCloser(body),
 		ContentLength: int64(len(body)),
+		// GetBody lets the transport safely retry the request on a stale
+		// keep-alive connection, matching what http.NewRequest would set.
+		GetBody: func() (io.ReadCloser, error) {
+			return newBytesReadCloser(body), nil
+		},
 	}
 
 	resp, err := c.httpClient.Do(req)

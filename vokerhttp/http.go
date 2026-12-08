@@ -123,9 +123,10 @@ func buildAdapterRequest[E any](ctx context.Context, event E, build func(context
 		return nil, err
 	}
 	if req.Context() != reqCtx {
-		if _, ok := EventFromContext[E](req.Context()); !ok {
-			req = req.WithContext(context.WithValue(req.Context(), eventContextKey{}, event))
-		}
+		// The adapter built the request from some other context. Always
+		// attach the current event so a stale event of the same type already
+		// present in that context can't shadow it.
+		req = req.WithContext(context.WithValue(req.Context(), eventContextKey{}, event))
 	}
 	return req, nil
 }

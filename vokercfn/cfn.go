@@ -328,7 +328,7 @@ func marshalFailedResponse(resp response) []byte {
 	lo, hi := 0, len(fullReason)
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
-		for mid > lo && mid < len(fullReason) && !utf8.RuneStart(fullReason[mid]) {
+		for mid > lo && !isCutPoint(fullReason, mid) {
 			mid--
 		}
 		if mid == lo {
@@ -341,10 +341,31 @@ func marshalFailedResponse(resp response) []byte {
 			lo = mid
 		} else {
 			hi = mid - 1
-			for hi > lo && hi < len(fullReason) && !utf8.RuneStart(fullReason[hi]) {
+			for hi > lo && !isCutPoint(fullReason, hi) {
 				hi--
 			}
 		}
 	}
 	return best
+}
+
+// isCutPoint reports whether s[:i] ends on a boundary that forward UTF-8
+// decoding would produce: either a valid rune boundary, or the edge of an
+// invalid byte (which decodes as a single-byte RuneError). Treating stray
+// continuation bytes as cut points lets truncation stop just before an invalid
+// byte instead of backing up into the preceding valid text.
+func isCutPoint(s string, i int) bool {
+	if i <= 0 || i >= len(s) || utf8.RuneStart(s[i]) {
+		return true
+	}
+	for j := i - 1; j >= 0 && j > i-utf8.UTFMax; j-- {
+		if utf8.RuneStart(s[j]) {
+			// s[i] is a continuation byte; it is inside a rune only if the
+			// sequence starting at j decodes validly and extends past i.
+			_, size := utf8.DecodeRuneInString(s[j:])
+			return j+size <= i
+		}
+	}
+	// No lead byte within UTFMax-1 bytes: s[i] is a stray continuation byte.
+	return true
 }

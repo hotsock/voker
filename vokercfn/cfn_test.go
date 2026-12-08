@@ -356,6 +356,31 @@ func TestMarshalFailedResponseBinarySearchTruncation(t *testing.T) {
 	}
 }
 
+func TestMarshalFailedResponseTruncatesBeforeInvalidUTF8(t *testing.T) {
+	// JSON encoding rejects invalid UTF-8, so the longest usable prefix ends
+	// just before the stray continuation byte.
+	body := marshalFailedResponse(response{
+		Status:             statusFailed,
+		Reason:             "abc\x80" + strings.Repeat("a", maxResponseBytes),
+		PhysicalResourceID: "physical-123",
+		StackID:            "stack-123",
+		RequestID:          "request-123",
+		LogicalResourceID:  "Thing",
+	})
+	assert.LessOrEqual(t, len(body), maxResponseBytes)
+	assert.Equal(t, "abc", decodeResponse(t, body).Reason)
+}
+
+func TestIsCutPoint(t *testing.T) {
+	s := "a\x80b🙂\xe2\x82c"
+	// a  \x80  b  F0 9F 99 82  E2 82  c
+	// 0   1    2  3  4  5  6   7  8   9
+	want := map[int]bool{0: true, 1: true, 2: true, 3: true, 4: false, 5: false, 6: false, 7: true, 8: true, 9: true, 10: true}
+	for i, w := range want {
+		assert.Equal(t, w, isCutPoint(s, i), "index %d", i)
+	}
+}
+
 type observedProperties struct {
 	ServiceToken string `json:"ServiceToken"`
 	Message      string `json:"Message"`
