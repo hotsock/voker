@@ -309,3 +309,31 @@ func TestEventFromContext(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+// staleCtxAdapter ignores the ctx it is given and builds requests from a
+// stored context that already carries an older event of the same type.
+type staleCtxAdapter struct {
+	ctx context.Context
+}
+
+func (a staleCtxAdapter) Request(_ context.Context, event FunctionURLRequest) (*http.Request, error) {
+	return http.NewRequestWithContext(a.ctx, "GET", "https://example.com/", nil)
+}
+
+func (staleCtxAdapter) Response(resp *http.Response) (struct{}, error) { return struct{}{}, nil }
+
+func TestEventHandler_AttachesCurrentEventOverStaleContext(t *testing.T) {
+	stale := newTestFunctionURLRequest()
+	stale.RawPath = "/stale"
+	current := newTestFunctionURLRequest()
+	current.RawPath = "/current"
+
+	var got FunctionURLRequest
+	handler := eventHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = EventFromContext[FunctionURLRequest](r.Context())
+	}), staleCtxAdapter{ctx: context.WithValue(context.Background(), eventContextKey{}, stale)})
+
+	_, err := handler(context.Background(), current)
+	require.NoError(t, err)
+	assert.Equal(t, "/current", got.RawPath)
+}

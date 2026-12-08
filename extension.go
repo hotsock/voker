@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -39,16 +40,19 @@ const sigtermContextDeadline = 500 * time.Millisecond
 type extensionManager struct {
 	extensions []InternalExtension
 	client     *extensionAPIClient
-	done       chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	logger     *slog.Logger
 }
 
 func newExtensionManager(runtimeAPI string, extensions []InternalExtension, logger *slog.Logger) *extensionManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &extensionManager{
 		extensions: extensions,
 		client:     newExtensionAPIClient(runtimeAPI, len(extensions)),
-		done:       make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
 		logger:     logger,
 	}
 }
@@ -97,7 +101,7 @@ func (m *extensionManager) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), sigtermContextDeadline)
 	defer cancel()
 
-	close(m.done)
+	m.cancel()
 
 	for _, ext := range m.extensions {
 		if ext.OnSIGTERM != nil {
@@ -124,57 +128,32 @@ func callOnInvoke(ext InternalExtension, eventPayload *ExtensionEventPayload) {
 
 func (m *extensionManager) eventLoop(ext InternalExtension, id string) {
 	ctx := context.Background()
-
-	type result struct {
-		eventPayload *ExtensionEventPayload
-		err          error
-	}
-
-	// One long-lived poller keeps the blocking next() call interruptible
-	// without spawning a goroutine and channel per event. It polls only when
-	// handed a token, preserving the Extensions API contract: calling next()
-	// signals that the previous event has been fully processed.
-	poll := make(chan struct{})
-	results := make(chan result)
-	go func() {
-		for range poll {
-			event, err := m.client.next(id)
-			select {
-			case results <- result{event, err}:
-			case <-m.done:
-				return
-			}
-		}
-	}()
-	defer close(poll)
+	headers := http.Header{headerExtensionIdentifier: {id}}
 
 	for {
-		select {
-		case poll <- struct{}{}:
-		case <-m.done:
-			// SIGTERM signal received
+		event, err := m.client.nextWithHeaders(m.ctx, headers)
+		if err != nil {
+			if m.ctx.Err() != nil {
+				// SIGTERM signal received
+				return
+			}
+			m.logger.ErrorContext(ctx, "extension event loop error", "extension", ext.Name, "error", err)
+			return
+		}
+		if m.ctx.Err() != nil {
+			// SIGTERM signal received while the event was in flight; don't
+			// dispatch it concurrently with (or after) OnSIGTERM.
 			return
 		}
 
-		select {
-		case <-m.done:
-			// SIGTERM signal received
-			return
-		case res := <-results:
-			if res.err != nil {
-				m.logger.ErrorContext(ctx, "extension event loop error", "extension", ext.Name, "error", res.err)
-				return
+		switch event.EventType {
+		case ExtensionEventInvoke:
+			if ext.OnInvoke != nil {
+				callOnInvoke(ext, event)
 			}
-
-			switch res.eventPayload.EventType {
-			case ExtensionEventInvoke:
-				if ext.OnInvoke != nil {
-					callOnInvoke(ext, res.eventPayload)
-				}
-			default:
-				// Log unknown event types but continue processing
-				m.logger.ErrorContext(ctx, "extension received unknown event type", "extension", ext.Name, "eventType", res.eventPayload.EventType)
-			}
+		default:
+			// Log unknown event types but continue processing
+			m.logger.ErrorContext(ctx, "extension received unknown event type", "extension", ext.Name, "eventType", event.EventType)
 		}
 	}
 }
