@@ -153,7 +153,7 @@ func captureStackTrace() []StackFrame {
 	}
 
 	frames := runtime.CallersFrames(pcs[:n])
-	var stackFrames []StackFrame
+	stackFrames := make([]StackFrame, 0, n)
 
 	for {
 		frame, more := frames.Next()
@@ -171,13 +171,18 @@ func formatFrame(frame runtime.Frame) StackFrame {
 	path := frame.File
 	label := frame.Function
 
-	// Strip GOPATH/module path from file path
-	// Count slashes in function name to determine how many path components to keep
-	slashCount := strings.Count(label, "/")
-	if slashCount > 0 {
-		parts := strings.Split(path, "/")
-		if len(parts) > slashCount+1 {
-			path = strings.Join(parts[len(parts)-slashCount-1:], "/")
+	// Strip GOPATH/module path from file path by keeping the last slashCount+1
+	// path components without allocating a split slice.
+	if slashCount := strings.Count(label, "/"); slashCount > 0 {
+		remaining := slashCount + 1
+		for i := len(path) - 1; i >= 0; i-- {
+			if path[i] == '/' {
+				remaining--
+				if remaining == 0 {
+					path = path[i+1:]
+					break
+				}
+			}
 		}
 	}
 

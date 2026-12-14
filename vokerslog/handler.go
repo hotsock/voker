@@ -68,6 +68,11 @@ type Handler struct {
 	hasFunctionName    bool
 	hasFunctionVersion bool
 
+	// Pre-encoded static fragments computed once when the handler (or its
+	// WithAttrs logType override) is constructed, so Handle only copies bytes.
+	formattedType         []byte // leading sep + key + encoded h.logType (or nil if empty)
+	formattedRecordStatic []byte // encoded functionName and/or version fields inside "record"
+
 	// pre is the WithAttrs/WithGroup chain, serialized once so Handle only
 	// copies bytes.
 	pre *preformatted
@@ -169,7 +174,42 @@ func NewHandler(w io.Writer, options ...Option) *Handler {
 		opt(h)
 	}
 
+	h.buildStaticFields()
 	return h
+}
+
+func (h *Handler) buildStaticFields() {
+	h.buildFormattedType()
+	h.formattedRecordStatic = nil
+	if !h.hasFunctionName && !h.hasFunctionVersion {
+		return
+	}
+	var s handleState
+	s.h = h
+	if !h.json {
+		s.prefix = []byte("record.")
+		s.sep = true
+	}
+	if h.hasFunctionName {
+		s.appendBuiltinKey("functionName")
+		s.appendString(h.functionName)
+	}
+	if h.hasFunctionVersion {
+		s.appendBuiltinKey("version")
+		s.appendString(h.functionVersion)
+	}
+	h.formattedRecordStatic = s.buf
+}
+
+func (h *Handler) buildFormattedType() {
+	if h.logType == "" {
+		h.formattedType = nil
+		return
+	}
+	s := handleState{h: h, sep: true}
+	s.appendBuiltinKey(TypeKey)
+	s.appendString(h.logType)
+	h.formattedType = s.buf
 }
 
 func loggerLevelFromLambdaEnv() slog.Level {
@@ -194,27 +234,35 @@ func loggerLevelFromString(level string) slog.Level {
 }
 
 func lambdaLoggerLevelString(l slog.Level) string {
-	str := func(base string, val slog.Level) string {
-		if val == 0 {
-			return base
-		}
-		return fmt.Sprintf("%s%+d", base, val)
-	}
+	var buf [16]byte
+	return string(appendLevelName(buf[:0], l))
+}
 
+func appendLevelName(b []byte, l slog.Level) []byte {
+	var base string
+	var offset slog.Level
 	switch {
 	case l < slog.LevelDebug:
-		return str("TRACE", l-(slog.LevelDebug-traceLevelDebugOffset))
+		base, offset = "TRACE", l-(slog.LevelDebug-traceLevelDebugOffset)
 	case l < slog.LevelInfo:
-		return str("DEBUG", l-slog.LevelDebug)
+		base, offset = "DEBUG", l-slog.LevelDebug
 	case l < slog.LevelWarn:
-		return str("INFO", l-slog.LevelInfo)
+		base, offset = "INFO", l-slog.LevelInfo
 	case l < slog.LevelError:
-		return str("WARN", l-slog.LevelWarn)
+		base, offset = "WARN", l-slog.LevelWarn
 	case l < slog.LevelError+fatalLevelErrorOffset:
-		return str("ERROR", l-slog.LevelError)
+		base, offset = "ERROR", l-slog.LevelError
 	default:
-		return str("FATAL", l-(slog.LevelError+fatalLevelErrorOffset))
+		base, offset = "FATAL", l-(slog.LevelError+fatalLevelErrorOffset)
 	}
+	b = append(b, base...)
+	if offset == 0 {
+		return b
+	}
+	if offset > 0 {
+		b = append(b, '+')
+	}
+	return strconv.AppendInt(b, int64(offset), 10)
 }
 
 func loggerIsJSON() bool {
@@ -290,15 +338,20 @@ func (h *Handler) preformatAttrs(attrs []slog.Attr) {
 	start := len(s.buf)
 
 	atTop := len(p.groups) == 0
+	typeChanged := false
 	for _, a := range attrs {
 		if atTop && a.Key == TypeKey {
 			a.Value = a.Value.Resolve()
 			if a.Value.Kind() == slog.KindString {
 				h.logType = a.Value.String()
+				typeChanged = true
 				continue
 			}
 		}
 		s.appendAttr(a)
+	}
+	if typeChanged {
+		h.buildFormattedType()
 	}
 
 	if len(s.buf) == start {
@@ -318,12 +371,7 @@ func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
 	s := newHandleState(h)
 	defer s.free()
 
-	if h.json {
-		s.buf = append(s.buf, '{')
-	}
-
-	s.appendBuiltinKey(slog.LevelKey)
-	s.appendString(lambdaLoggerLevelString(record.Level))
+	s.appendLevelHeader(record.Level)
 
 	if record.Message != "" {
 		s.appendBuiltinKey(slog.MessageKey)
@@ -335,26 +383,36 @@ func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
 		s.appendTime(record.Time)
 	}
 
-	if reqID, hasReq := requestID(ctx); h.hasFunctionName || h.hasFunctionVersion || hasReq {
-		s.openBuiltinGroup("record")
-		if h.hasFunctionName {
-			s.appendBuiltinKey("functionName")
-			s.appendString(h.functionName)
+	if reqID, hasReq := requestID(ctx); len(h.formattedRecordStatic) > 0 || hasReq {
+		if h.json {
+			s.buf = append(s.buf, `,"record":{`...)
+			if len(h.formattedRecordStatic) > 0 {
+				s.buf = append(s.buf, h.formattedRecordStatic...)
+				if hasReq {
+					s.buf = append(s.buf, `,"requestId":`...)
+					s.buf = appendJSONString(s.buf, reqID)
+				}
+			} else {
+				s.buf = append(s.buf, `"requestId":`...)
+				s.buf = appendJSONString(s.buf, reqID)
+			}
+			s.buf = append(s.buf, '}')
+		} else {
+			s.buf = append(s.buf, h.formattedRecordStatic...)
+			if hasReq {
+				s.buf = append(s.buf, " record.requestId="...)
+				s.buf = strconv.AppendQuote(s.buf, reqID)
+			}
 		}
-		if h.hasFunctionVersion {
-			s.appendBuiltinKey("version")
-			s.appendString(h.functionVersion)
-		}
-		if hasReq {
-			s.appendBuiltinKey("requestId")
-			s.appendString(reqID)
-		}
-		s.closeBuiltinGroup()
 	}
 
-	if logType := s.recordType(&record); logType != "" {
-		s.appendBuiltinKey(TypeKey)
-		s.appendString(logType)
+	if logType, overridden := s.recordType(&record); overridden {
+		if logType != "" {
+			s.appendBuiltinKey(TypeKey)
+			s.appendString(logType)
+		}
+	} else {
+		s.buf = append(s.buf, h.formattedType...)
 	}
 
 	if h.source && record.PC != 0 {
@@ -381,6 +439,49 @@ func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
 
 	_, err := h.out.Write(s.buf)
 	return err
+}
+
+func (s *handleState) appendLevelHeader(l slog.Level) {
+	if s.h.json {
+		switch l {
+		case slog.LevelInfo:
+			s.buf = append(s.buf, `{"level":"INFO"`...)
+		case slog.LevelError:
+			s.buf = append(s.buf, `{"level":"ERROR"`...)
+		case slog.LevelWarn:
+			s.buf = append(s.buf, `{"level":"WARN"`...)
+		case slog.LevelDebug:
+			s.buf = append(s.buf, `{"level":"DEBUG"`...)
+		case slog.LevelDebug - traceLevelDebugOffset:
+			s.buf = append(s.buf, `{"level":"TRACE"`...)
+		case slog.LevelError + fatalLevelErrorOffset:
+			s.buf = append(s.buf, `{"level":"FATAL"`...)
+		default:
+			s.buf = append(s.buf, `{"level":"`...)
+			s.buf = appendLevelName(s.buf, l)
+			s.buf = append(s.buf, '"')
+		}
+	} else {
+		switch l {
+		case slog.LevelInfo:
+			s.buf = append(s.buf, `level="INFO"`...)
+		case slog.LevelError:
+			s.buf = append(s.buf, `level="ERROR"`...)
+		case slog.LevelWarn:
+			s.buf = append(s.buf, `level="WARN"`...)
+		case slog.LevelDebug:
+			s.buf = append(s.buf, `level="DEBUG"`...)
+		case slog.LevelDebug - traceLevelDebugOffset:
+			s.buf = append(s.buf, `level="TRACE"`...)
+		case slog.LevelError + fatalLevelErrorOffset:
+			s.buf = append(s.buf, `level="FATAL"`...)
+		default:
+			s.buf = append(s.buf, `level="`...)
+			s.buf = appendLevelName(s.buf, l)
+			s.buf = append(s.buf, '"')
+		}
+	}
+	s.sep = true
 }
 
 var _ slog.Handler = (*Handler)(nil)
@@ -455,15 +556,13 @@ func (s *handleState) loadPreformatted(p *preformatted) {
 	s.prefixQuote = p.prefixQuote
 }
 
-// recordType returns the effective "type" value for a record: the handler's
-// type (from WithType or a TypeKey attr passed to WithAttrs), overridden by a
-// top-level string attribute named TypeKey on the record. Attributes nested in
-// a group are not considered. The resolved TypeKey values are kept for
-// appendAttrs so a LogValuer is only resolved once.
-func (s *handleState) recordType(r *slog.Record) string {
-	logType := s.h.logType
-	if len(s.h.pre.groups) > 0 {
-		return logType
+// recordType reports whether a top-level string attribute named TypeKey on r
+// overrides the handler's default logType, and returns the overridden value.
+// Attributes nested in a group are not considered. The resolved TypeKey values
+// are kept for appendAttrs so a LogValuer is only resolved once.
+func (s *handleState) recordType(r *slog.Record) (logType string, overridden bool) {
+	if len(s.h.pre.groups) > 0 || r.NumAttrs() == 0 {
+		return "", false
 	}
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key == TypeKey {
@@ -471,11 +570,12 @@ func (s *handleState) recordType(r *slog.Record) string {
 			s.typeValues = append(s.typeValues, v)
 			if v.Kind() == slog.KindString {
 				logType = v.String()
+				overridden = true
 			}
 		}
 		return true
 	})
-	return logType
+	return logType, overridden
 }
 
 // appendAttrs writes the preformatted chain, then the record's attributes
@@ -484,26 +584,34 @@ func (s *handleState) recordType(r *slog.Record) string {
 func (s *handleState) appendAttrs(r *slog.Record) {
 	p := s.h.pre
 	s.loadPreformatted(p)
-	for _, name := range p.groups[p.nOpen:] {
-		s.marks = append(s.marks, s.openGroup(name))
-	}
-
-	atTop := len(p.groups) == 0
-	n := 0
-	r.Attrs(func(a slog.Attr) bool {
-		if atTop && a.Key == TypeKey {
-			a.Value = s.typeValues[n]
-			n++
-			if a.Value.Kind() == slog.KindString {
-				return true
-			}
+	if r.NumAttrs() > 0 {
+		for _, name := range p.groups[p.nOpen:] {
+			s.marks = append(s.marks, s.openGroup(name))
 		}
-		s.appendAttr(a)
-		return true
-	})
 
-	for _, v := range slices.Backward(s.marks) {
-		s.closeGroup(v)
+		if len(s.typeValues) > 0 {
+			n := 0
+			r.Attrs(func(a slog.Attr) bool {
+				if a.Key == TypeKey {
+					a.Value = s.typeValues[n]
+					n++
+					if a.Value.Kind() == slog.KindString {
+						return true
+					}
+				}
+				s.appendAttr(a)
+				return true
+			})
+		} else {
+			r.Attrs(func(a slog.Attr) bool {
+				s.appendAttr(a)
+				return true
+			})
+		}
+
+		for _, v := range slices.Backward(s.marks) {
+			s.closeGroup(v)
+		}
 	}
 	if s.h.json {
 		for range p.nOpen {

@@ -249,14 +249,19 @@ func runInvocationWorkers(
 
 func sendInitError(client *runtimeClient, err error) error {
 	errResp := newErrorResponse(err)
-	errorJSON, marshalErr := json.Marshal(errResp)
-	if marshalErr != nil {
-		errorJSON = fmt.Appendf(nil, `{"errorMessage":"failed to marshal initialization error: %s","errorType":"Runtime.MarshalError"}`, marshalErr)
-	}
+	errorJSON := marshalErrorResponse(errResp, "initialization error")
 	if postErr := client.initFailure(errorJSON, errResp.Type); postErr != nil {
 		return fmt.Errorf("failed to send initialization error: %w", postErr)
 	}
 	return nil
+}
+
+func marshalErrorResponse(errResp *ErrorResponse, label string) []byte {
+	errorJSON, err := json.Marshal(errResp)
+	if err != nil {
+		return fmt.Appendf(nil, `{"errorMessage":"failed to marshal %s: %s","errorType":"Runtime.MarshalError"}`, label, err)
+	}
+	return errorJSON
 }
 
 func handleInvocation[TIn, TOut any](client *runtimeClient, handler func(context.Context, TIn) (TOut, error), options *options) error {
@@ -269,11 +274,9 @@ func handleInvocationContext[TIn, TOut any](workerCtx context.Context, client *r
 		return fmt.Errorf("failed to get next invocation: %w", err)
 	}
 
-	traceID := inv.headers.Get(headerTraceID)
-
 	deadline, err := parseDeadline(inv.headers.Get(headerDeadlineMS))
 	if err != nil {
-		return sendError(context.Background(), inv, newErrorResponse(err), options)
+		return sendError(context.Background(), inv, err, options)
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -282,19 +285,19 @@ func handleInvocationContext[TIn, TOut any](workerCtx context.Context, client *r
 	lc := &LambdaContext{
 		AwsRequestID:       inv.requestID,
 		InvokedFunctionArn: inv.headers.Get(headerFunctionARN),
-		TraceID:            traceID,
+		TraceID:            inv.headers.Get(headerTraceID),
 		TenantID:           inv.headers.Get(headerTenantID),
 	}
 
 	if cognitoJSON := inv.headers.Get(headerCognitoIdentity); cognitoJSON != "" {
 		if err := json.Unmarshal([]byte(cognitoJSON), &lc.Identity); err != nil {
-			return sendError(ctx, inv, newErrorResponse(fmt.Errorf("failed to parse cognito identity: %w", err)), options)
+			return sendError(ctx, inv, fmt.Errorf("failed to parse cognito identity: %w", err), options)
 		}
 	}
 
 	if clientJSON := inv.headers.Get(headerClientContext); clientJSON != "" {
 		if err := json.Unmarshal([]byte(clientJSON), &lc.ClientContext); err != nil {
-			return sendError(ctx, inv, newErrorResponse(fmt.Errorf("failed to parse client context: %w", err)), options)
+			return sendError(ctx, inv, fmt.Errorf("failed to parse client context: %w", err), options)
 		}
 	}
 
@@ -312,7 +315,7 @@ func handleInvocationContext[TIn, TOut any](workerCtx context.Context, client *r
 		}
 		if streamErr != nil {
 			options.logger.ErrorContext(ctx, "streaming invocation error", "error", streamErr)
-			if typed, ok := streamErr.(*ErrorResponse); ok && typed.fatal {
+			if typed, ok := errors.AsType[*ErrorResponse](streamErr); ok && typed.fatal {
 				return errHandlerPanicked
 			}
 		}
@@ -352,13 +355,17 @@ func callHandler[TIn, TOut any](ctx context.Context, payload []byte, handler fun
 	// Note: this also bypasses JSON validation. A jsontext.Value handler
 	// receives the bytes as-is, even if the payload is empty or not valid JSON,
 	// and is responsible for handling those cases itself.
-	if raw, ok := any(&input).(*jsontext.Value); ok {
-		*raw = payload
-	} else if err := json.Unmarshal(payload, &input); err != nil {
-		return handlerResponse{}, &ErrorResponse{
-			Message: fmt.Sprintf("failed to unmarshal input: %v", err),
-			Type:    "Runtime.UnmarshalError",
+	if _, ok := any(input).(jsontext.Value); ok {
+		input = any(jsontext.Value(payload)).(TIn)
+	} else {
+		var decoded TIn
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			return handlerResponse{}, &ErrorResponse{
+				Message: fmt.Sprintf("failed to unmarshal input: %v", err),
+				Type:    "Runtime.UnmarshalError",
+			}
 		}
+		input = decoded
 	}
 
 	output, err := handler(ctx, input)
@@ -366,10 +373,7 @@ func callHandler[TIn, TOut any](ctx context.Context, payload []byte, handler fun
 		return handlerResponse{}, newErrorResponse(err)
 	}
 
-	// Box the generic output once and reuse the interface value for the
-	// streaming checks and JSON marshaling below.
-	boxed := any(output)
-	if stream, ok := boxed.(io.Reader); ok {
+	if stream, ok := any(output).(io.Reader); ok {
 		contentType := "application/octet-stream"
 		if typed, ok := stream.(interface{ ContentType() string }); ok {
 			contentType = typed.ContentType()
@@ -377,7 +381,9 @@ func callHandler[TIn, TOut any](ctx context.Context, payload []byte, handler fun
 		return handlerResponse{stream: stream, contentType: contentType}, nil
 	}
 
-	responseBytes, err := json.Marshal(boxed)
+	// Pass &output so encoding/json/v2 receives an addressable value and avoids
+	// allocating a scratch copy via reflect.unsafe_New.
+	responseBytes, err := json.Marshal(&output)
 	if err != nil {
 		return handlerResponse{}, &ErrorResponse{
 			Message: fmt.Sprintf("failed to marshal output: %v", err),
@@ -390,12 +396,7 @@ func callHandler[TIn, TOut any](ctx context.Context, payload []byte, handler fun
 
 func sendError(ctx context.Context, inv *invocation, err error, options *options) error {
 	errResp := newErrorResponse(err)
-
-	errorJSON, marshalErr := json.Marshal(errResp)
-	if marshalErr != nil {
-		// If we can't marshal the error, create a simple error
-		errorJSON = fmt.Appendf(nil, `{"errorMessage":"failed to marshal error: %s","errorType":"Runtime.MarshalError"}`, marshalErr.Error())
-	}
+	errorJSON := marshalErrorResponse(errResp, "error")
 
 	// Errors raised before the LambdaContext is attached still carry the
 	// request ID, for handlers that read it from ctx.
@@ -403,15 +404,18 @@ func sendError(ctx context.Context, inv *invocation, err error, options *options
 		ctx = NewContext(ctx, &LambdaContext{AwsRequestID: inv.requestID})
 	}
 
-	attrs := []any{"error", errResp}
-	if h, ok := options.logger.Handler().(lambdaRecordHandler); !ok || !h.AddsLambdaRecord() {
-		attrs = append(attrs, slog.Group("record",
-			"functionName", options.functionName,
-			"version", options.functionVersion,
-			"requestId", inv.requestID,
-		))
+	if h, ok := options.logger.Handler().(lambdaRecordHandler); ok && h.AddsLambdaRecord() {
+		options.logger.ErrorContext(ctx, "invocation error", "error", errResp)
+	} else {
+		options.logger.ErrorContext(ctx, "invocation error",
+			"error", errResp,
+			slog.Group("record",
+				"functionName", options.functionName,
+				"version", options.functionVersion,
+				"requestId", inv.requestID,
+			),
+		)
 	}
-	options.logger.ErrorContext(ctx, "invocation error", attrs...)
 
 	if err := inv.failure(errorJSON, errResp.Type); err != nil {
 		return fmt.Errorf("failed to send error response: %w", err)

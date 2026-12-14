@@ -103,9 +103,9 @@ func TestStreamingResponseWriter_PreservesWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.finish())
 
-	require.GreaterOrEqual(t, len(destination.writes), 4)
-	assert.Equal(t, "first", string(destination.writes[len(destination.writes)-2]))
-	assert.Equal(t, "second", string(destination.writes[len(destination.writes)-1]))
+	require.Equal(t, 3, len(destination.writes))
+	assert.Equal(t, "first", string(destination.writes[1]))
+	assert.Equal(t, "second", string(destination.writes[2]))
 }
 
 func TestStreamingResponseWriter_SniffsContentType(t *testing.T) {
@@ -160,20 +160,6 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
-// metadataOnlyFailingWriter fails after the first write so the metadata JSON
-// succeeds but the delimiter write fails.
-type metadataOnlyFailingWriter struct {
-	writes int
-}
-
-func (w *metadataOnlyFailingWriter) Write(p []byte) (int, error) {
-	w.writes++
-	if w.writes > 1 {
-		return 0, io.ErrClosedPipe
-	}
-	return len(p), nil
-}
-
 func TestStreamingResponseWriter_WriteHeaderValidation(t *testing.T) {
 	t.Run("invalid code panics", func(t *testing.T) {
 		w := newStreamingResponseWriter(&bytes.Buffer{}, (&FunctionURL{}).StreamingResponseMetadata)
@@ -205,17 +191,11 @@ func TestStreamingResponseWriter_WriteHeaderValidation(t *testing.T) {
 }
 
 func TestStreamingResponseWriter_DestinationErrors(t *testing.T) {
-	t.Run("metadata write fails", func(t *testing.T) {
+	t.Run("prelude write fails", func(t *testing.T) {
 		w := newStreamingResponseWriter(failingWriter{}, (&FunctionURL{}).StreamingResponseMetadata)
 		_, err := io.WriteString(w, "body")
 		assert.ErrorIs(t, err, io.ErrClosedPipe)
 		assert.ErrorIs(t, w.finish(), io.ErrClosedPipe)
-	})
-
-	t.Run("delimiter write fails", func(t *testing.T) {
-		w := newStreamingResponseWriter(&metadataOnlyFailingWriter{}, (&FunctionURL{}).StreamingResponseMetadata)
-		w.WriteHeader(http.StatusOK)
-		assert.ErrorIs(t, w.err, io.ErrClosedPipe)
 	})
 
 	t.Run("write after error keeps failing", func(t *testing.T) {

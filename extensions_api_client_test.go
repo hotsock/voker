@@ -2,6 +2,7 @@ package voker
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -123,5 +124,37 @@ func TestExtensionAPIClient_Next_Error(t *testing.T) {
 
 	if err == nil {
 		t.Fatal("expected error, got nil")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestExtensionAPIClient_Register_ReplayableBody(t *testing.T) {
+	client := newExtensionAPIClient("127.0.0.1:1", 1)
+	var getBody func() (io.ReadCloser, error)
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		getBody = r.GetBody
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{headerExtensionIdentifier: {"id"}},
+			Body:       http.NoBody,
+		}, nil
+	})
+
+	if _, err := client.register("TestExtension", []ExtensionEventType{ExtensionEventInvoke}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if getBody == nil {
+		t.Fatal("expected register request to set GetBody so the transport can retry it")
+	}
+	body, err := getBody()
+	if err != nil {
+		t.Fatalf("GetBody: %v", err)
+	}
+	got, _ := io.ReadAll(body)
+	if string(got) != `{"events":["INVOKE"]}` {
+		t.Errorf("unexpected replayed body: %s", got)
 	}
 }

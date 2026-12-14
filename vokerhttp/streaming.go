@@ -107,11 +107,8 @@ func (w *streamingResponseWriter) commit(statusCode int) {
 		w.err = fmt.Errorf("failed to marshal streaming response metadata: %w", err)
 		return
 	}
+	metadata = append(metadata, streamingMetadataDelimiter[:]...)
 	if _, err := w.destination.Write(metadata); err != nil {
-		w.err = err
-		return
-	}
-	if _, err := w.destination.Write(streamingMetadataDelimiter[:]); err != nil {
 		w.err = err
 	}
 }

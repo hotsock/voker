@@ -1,11 +1,9 @@
 package vokerhttp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 )
 
 // APIGatewayV1 implements [Adapter] for API Gateway v1 REST API
@@ -96,7 +94,7 @@ type APIGatewayV1Response struct {
 
 // Request converts an API Gateway v1 event into an *http.Request.
 func (a *APIGatewayV1) Request(ctx context.Context, event APIGatewayV1Request) (*http.Request, error) {
-	body, err := decodeEventBody(event.Body, event.IsBase64Encoded)
+	body, err := eventBodyReader(event.Body, event.IsBase64Encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +111,7 @@ func (a *APIGatewayV1) Request(ctx context.Context, event APIGatewayV1Request) (
 	}
 	fullURL := "https://" + host + uri
 
-	req, err := http.NewRequestWithContext(ctx, event.HTTPMethod, fullURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, event.HTTPMethod, fullURL, body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -140,13 +138,7 @@ func (a *APIGatewayV1) Response(resp *http.Response) (APIGatewayV1Response, erro
 	}
 
 	// Use MultiValueHeaders to preserve all header values (including multiple Set-Cookie)
-	multiHeaders := make(map[string][]string, len(resp.Header))
-	for k, vals := range resp.Header {
-		multiHeaders[strings.ToLower(k)] = vals
-	}
-	if len(multiHeaders) > 0 {
-		out.MultiValueHeaders = multiHeaders
-	}
+	out.MultiValueHeaders = lowercaseMultiHeaders(resp.Header, false)
 
 	return out, nil
 }
@@ -154,13 +146,8 @@ func (a *APIGatewayV1) Response(resp *http.Response) (APIGatewayV1Response, erro
 // StreamingResponseMetadata converts HTTP status and headers into the Lambda
 // streaming integration prelude used by API Gateway REST APIs.
 func (a *APIGatewayV1) StreamingResponseMetadata(statusCode int, header http.Header) StreamingResponseMetadata {
-	out := StreamingResponseMetadata{StatusCode: statusCode}
-	multiHeaders := make(map[string][]string, len(header))
-	for k, values := range header {
-		multiHeaders[strings.ToLower(k)] = append([]string(nil), values...)
+	return StreamingResponseMetadata{
+		StatusCode:        statusCode,
+		MultiValueHeaders: lowercaseMultiHeaders(header, true),
 	}
-	if len(multiHeaders) > 0 {
-		out.MultiValueHeaders = multiHeaders
-	}
-	return out
 }

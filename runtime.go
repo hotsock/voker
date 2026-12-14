@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"log/slog"
@@ -128,12 +127,49 @@ func (c *runtimeClient) next() (*invocation, error) {
 	return c.nextContext(context.Background())
 }
 
+// shared read-only header maps and values for Runtime API requests.
+// http.Client.Do and http.Transport never mutate request headers for these
+// non-redirecting requests, so sharing them across concurrent workers is safe.
+var (
+	userAgentValue       = []string{userAgent}
+	contentTypeJSONValue = []string{contentTypeJSON}
+	nextHeaders          = http.Header{headerUserAgent: userAgentValue}
+	postJSONHeaders      = http.Header{
+		headerUserAgent:   userAgentValue,
+		headerContentType: contentTypeJSONValue,
+	}
+)
+
+// nopCloserBytesReader combines a bytes.Reader and a no-op Close into a single
+// allocation for Runtime API POST bodies while preserving io.WriterTo.
+type nopCloserBytesReader struct {
+	bytes.Reader
+}
+
+func (*nopCloserBytesReader) Close() error { return nil }
+
+func newBytesReadCloser(body []byte) io.ReadCloser {
+	if len(body) == 0 {
+		return http.NoBody
+	}
+	var r nopCloserBytesReader
+	r.Reset(body)
+	return &r
+}
+
+func withRequestContext(req *http.Request, ctx context.Context) *http.Request {
+	if ctx == nil || ctx == context.Background() {
+		return req
+	}
+	return req.WithContext(ctx)
+}
+
 func (c *runtimeClient) nextContext(ctx context.Context) (*invocation, error) {
-	req := (&http.Request{
+	req := withRequestContext(&http.Request{
 		Method: http.MethodGet,
 		URL:    c.nextURL,
-		Header: http.Header{headerUserAgent: userAgentValue},
-	}).WithContext(ctx)
+		Header: nextHeaders,
+	}, ctx)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -158,10 +194,6 @@ func (c *runtimeClient) nextContext(ctx context.Context) (*invocation, error) {
 	}, nil
 }
 
-// userAgentValue is the shared User-Agent header value. Requests only ever
-// read it, so it is safe to share across concurrent workers.
-var userAgentValue = []string{userAgent}
-
 func readBody(resp *http.Response) ([]byte, error) {
 	if resp.ContentLength < 0 {
 		return io.ReadAll(resp.Body)
@@ -182,27 +214,29 @@ func (inv *invocation) success(responsePayload []byte) error {
 }
 
 func (inv *invocation) successStreaming(ctx context.Context, reader io.Reader, contentType string) (streamErr error, responseErr error) {
-	body := &streamingRequestBody{reader: reader}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, inv.client.invocationURL(inv.requestID, responsePath).String(), body)
-	if err != nil {
-		return nil, err
-	}
-
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	req.Header.Set(headerContentType, contentType)
-	req.Header.Set(headerUserAgent, userAgent)
-	req.Header.Set(headerResponseMode, "streaming")
-	req.TransferEncoding = []string{"chunked"}
-	req.Trailer = http.Header{
+	trailer := http.Header{
 		headerFunctionErrorType: nil,
 		headerStreamErrorBody:   nil,
 	}
-	body.trailer = req.Trailer
-	// Lambda requires the runtime to close the response connection after a
-	// streaming invocation instead of returning it to the transport pool.
-	req.Close = true
+	body := &streamingRequestBody{reader: reader, trailer: trailer}
+	req := withRequestContext(&http.Request{
+		Method: http.MethodPost,
+		URL:    inv.client.invocationURL(inv.requestID, responsePath),
+		Header: http.Header{
+			headerContentType:  {contentType},
+			headerUserAgent:    userAgentValue,
+			headerResponseMode: {"streaming"},
+		},
+		Body:             body,
+		TransferEncoding: []string{"chunked"},
+		Trailer:          trailer,
+		// Lambda requires the runtime to close the response connection after a
+		// streaming invocation instead of returning it to the transport pool.
+		Close: true,
+	}, ctx)
 
 	resp, err := inv.client.httpClient.Do(req)
 	if err != nil {
@@ -260,10 +294,7 @@ func (b *streamingRequestBody) Close() error {
 func (b *streamingRequestBody) setError(err error) {
 	b.streamErr = err
 	errorResponse := newErrorResponse(err)
-	errorJSON, marshalErr := json.Marshal(errorResponse)
-	if marshalErr != nil {
-		errorJSON = fmt.Appendf(nil, `{"errorMessage":"failed to marshal streaming error: %s","errorType":"Runtime.MarshalError"}`, marshalErr)
-	}
+	errorJSON := marshalErrorResponse(errorResponse, "streaming error")
 	b.trailer.Set(headerFunctionErrorType, errorResponse.Type)
 	b.trailer.Set(headerStreamErrorBody, base64.StdEncoding.EncodeToString(errorJSON))
 }
@@ -279,24 +310,27 @@ func (inv *invocation) failure(errorPayload []byte, errorType string) error {
 // is reported in the Lambda-Runtime-Function-Error-Type header on error
 // endpoint POSTs.
 func (c *runtimeClient) post(ctx context.Context, url *url.URL, body []byte, errorType string) error {
-	req := (&http.Request{
-		Method: http.MethodPost,
-		URL:    url,
-		Header: http.Header{
-			headerUserAgent:   userAgentValue,
-			headerContentType: contentTypeJSONValue,
-		},
-		Body:          io.NopCloser(bytes.NewReader(body)),
+	headers := postJSONHeaders
+	if errorType != "" {
+		headers = http.Header{
+			headerUserAgent:         userAgentValue,
+			headerContentType:       contentTypeJSONValue,
+			headerFunctionErrorType: {errorType},
+		}
+	}
+
+	req := withRequestContext(&http.Request{
+		Method:        http.MethodPost,
+		URL:           url,
+		Header:        headers,
+		Body:          newBytesReadCloser(body),
 		ContentLength: int64(len(body)),
 		// GetBody lets the transport safely retry the request on a stale
 		// reused connection, which matters after Lambda thaws the sandbox.
 		GetBody: func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(body)), nil
+			return newBytesReadCloser(body), nil
 		},
-	}).WithContext(ctx)
-	if errorType != "" {
-		req.Header.Set(headerFunctionErrorType, errorType)
-	}
+	}, ctx)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -315,7 +349,3 @@ func (c *runtimeClient) post(ctx context.Context, url *url.URL, body []byte, err
 
 	return nil
 }
-
-// contentTypeJSONValue is the shared Content-Type header value for Runtime
-// API POSTs. Requests only ever read it.
-var contentTypeJSONValue = []string{contentTypeJSON}

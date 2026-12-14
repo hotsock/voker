@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -345,4 +346,36 @@ func TestExtensionManager_Shutdown(t *testing.T) {
 	// Close server to terminate event loop
 	server.Close()
 	time.Sleep(50 * time.Millisecond)
+}
+
+func TestExtensionManager_EventLoop_NoInvokeAfterShutdown(t *testing.T) {
+	var invoked bool
+	ext := InternalExtension{
+		Name:     "TestExtension",
+		OnInvoke: func(context.Context, ExtensionEventPayload) { invoked = true },
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := newExtensionManager("127.0.0.1:1", []InternalExtension{ext}, logger)
+	// Simulate SIGTERM landing just as an INVOKE event response completes:
+	// the next call succeeds, but shutdown has already canceled the context.
+	calls := 0
+	mgr.client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 1 {
+			// Bound the loop if the event above was (wrongly) dispatched.
+			return nil, context.Canceled
+		}
+		mgr.cancel()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"eventType":"INVOKE","requestId":"req-1"}`)),
+		}, nil
+	})
+
+	mgr.eventLoop(ext, "test-id")
+
+	if invoked {
+		t.Error("expected OnInvoke not to be called after shutdown began")
+	}
 }

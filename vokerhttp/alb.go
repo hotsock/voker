@@ -1,11 +1,11 @@
 package vokerhttp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -54,7 +54,7 @@ type ALBResponse struct {
 
 // Request converts an ALB event into an *http.Request.
 func (a *ALB) Request(ctx context.Context, event ALBRequest) (*http.Request, error) {
-	body, err := decodeEventBody(event.Body, event.IsBase64Encoded)
+	body, err := eventBodyReader(event.Body, event.IsBase64Encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,7 @@ func (a *ALB) Request(ctx context.Context, event ALBRequest) (*http.Request, err
 	}
 	fullURL := scheme + "://" + host + uri
 
-	req, err := http.NewRequestWithContext(ctx, event.HTTPMethod, fullURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, event.HTTPMethod, fullURL, body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -107,34 +107,51 @@ func buildALBRawQuery(single map[string]string, multi map[string][]string) strin
 	// them first, so this preserves event values as-is instead of applying
 	// url.Values escaping. The event maps do not preserve the original
 	// parameter ordering.
-	values := multi
-	if len(values) == 0 {
-		values = make(map[string][]string, len(single))
-		for k, v := range single {
-			values[k] = []string{v}
-		}
+	if len(multi) == 0 && len(single) == 0 {
+		return ""
 	}
 
-	keys := make([]string, 0, len(values))
-	for k := range values {
+	var buf strings.Builder
+	if len(multi) > 0 {
+		keys := make([]string, 0, len(multi))
+		for k := range multi {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			for _, v := range multi[k] {
+				if buf.Len() > 0 {
+					buf.WriteByte('&')
+				}
+				buf.WriteString(k)
+				buf.WriteByte('=')
+				buf.WriteString(v)
+			}
+		}
+		return buf.String()
+	}
+
+	keys := make([]string, 0, len(single))
+	for k := range single {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
-
-	var parts []string
-	for _, k := range keys {
-		for _, v := range values[k] {
-			parts = append(parts, k+"="+v)
+	slices.Sort(keys)
+	for i, k := range keys {
+		if i > 0 {
+			buf.WriteByte('&')
 		}
+		buf.WriteString(k)
+		buf.WriteByte('=')
+		buf.WriteString(single[k])
 	}
-	return strings.Join(parts, "&")
+	return buf.String()
 }
 
 // Response converts the handler's *http.Response into an ALB response.
 func (a *ALB) Response(resp *http.Response) (ALBResponse, error) {
 	out := ALBResponse{
 		StatusCode:        resp.StatusCode,
-		StatusDescription: fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode)),
+		StatusDescription: strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode),
 	}
 	// Encode the body first: responseBody may set a sniffed Content-Type on
 	// resp.Header, which must be included in the header maps below.
@@ -145,14 +162,8 @@ func (a *ALB) Response(resp *http.Response) (ALBResponse, error) {
 	}
 
 	if a.MultiValueHeaders {
-		multiHeaders := make(map[string][]string, len(resp.Header))
-		for k, vals := range resp.Header {
-			multiHeaders[strings.ToLower(k)] = append([]string(nil), vals...)
-		}
-		if len(multiHeaders) > 0 {
-			out.MultiValueHeaders = multiHeaders
-		}
-	} else {
+		out.MultiValueHeaders = lowercaseMultiHeaders(resp.Header, true)
+	} else if len(resp.Header) > 0 {
 		headers := make(map[string]string, len(resp.Header))
 		for k, vals := range resp.Header {
 			if len(vals) == 0 {
